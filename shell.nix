@@ -30,10 +30,10 @@ pkgs.mkShell rec {
       # DNS Benchmarking
 
       graph-cli
+      (import ./dnspyre.nix { inherit pkgs; }) # uses Linux specific recvmsg syscall
     ]
     ++ (pkgs.lib.optionals pkgs.stdenv.isLinux [
       linuxPackages.perf
-      (import ./dnspyre.nix { inherit pkgs; }) # uses Linux specific recvmsg syscall
     ]);
 
   RUST_BACKTRACE = 1;
