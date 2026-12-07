@@ -88,6 +88,8 @@ impl Resolver {
             let start = Instant::now();
 
             let cache_key = CacheKey::from_packet(&request_packet);
+
+            // TODO: refactor into reply_from_cache & check out write() vs read() on RWLock
             if self.server_args.caching_enabled()
                 && let Some(dns_reply) = self
                     .request_cache
@@ -120,7 +122,7 @@ impl Resolver {
 
             self.request_associations.write().await.insert(
                 sender_key.clone(),
-                (*sender, request_packet, start, cache_key),
+                (*sender, request_packet, start, cache_key.clone()),
             );
 
             // We send the incoming client DNS packet to the configured relay DNS server via `relay_socket` and get back
@@ -171,21 +173,33 @@ impl Resolver {
                                     .set(cache_key, reply_buffer);
                             }
 
+                            // TODO: use request packet to do this logging instead of parsing the reply
                             if !self.server_args.quiet {
                                 println!(
                                     "Handled {:?} query for {} [{}ms]",
                                     reply_packet.question.r#type,
                                     reply_packet.question.domain_name,
-                                    started_at.elapsed().as_millis()
+                                    start.elapsed().as_millis()
                                 );
                             }
                         }
                         None => {
+                            // TODO: We seem to be running into this branch, which I don't think we should, ever.
+                            // For the request-association table, we only ever insert & remove in one specific place,
+                            // so if a key is missing and we end up in this branch, we either:
+                            // 1) never inserted it to begin with. Since we insert a request key unconditionally on every
+                            //    packet process step, this can't be it.
+                            // 2) already removed it before retrieving it again. If the same DNS request is processed
+                            //    more than once, then the hashmap would still only contain one element, since its hashmap.
+                            //    Later, when reading the upstream DNS server reply, we'd remove from the hashmap,
+                            //    leaving all but the first DNS requests without an entry in the hashmap, which means
+                            //    we don't know where to send data to.
                             eprintln!("No matching sender address for {:?}", unique_request_key);
                         }
                     }
                 }
                 Err(e) => {
+                    // TODO: handle error: divide into retry/transient and non-retry cases
                     dbg!(e);
                 }
             }
