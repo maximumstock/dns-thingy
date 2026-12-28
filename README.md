@@ -31,91 +31,62 @@ At that point `dns-block-tokio` can answer DNS queries, ie. `dig google.com @127
 
 ## Configuration
 
-See `dns-block-tokio --help` for the available options:
+All options live in a TOML config file. The only command-line flag is `--config <path>`.
+Without it, `dns-block-tokio` reads `config.toml` in the working directory. If that file does not exist, the defaults apply.
+If you pass `--config` and the file does not exist, `dns-block-tokio` exits with an error.
 
-```bash
-Usage: dns-block-tokio [OPTIONS]
+### General options
 
-Options:
-  -d, --dns-relay <DNS_RELAY>
-          DNS server to forward to
+The optional `[general]` table holds the server-wide options. Every key is optional; the values below are the defaults.
 
-          [default: 1.1.1.1:53]
-
-      --bind-address <BIND_ADDRESS>
-          Port to listen on
-
-          [default: 0.0.0.0]
-
-      --bind-port <BIND_PORT>
-          Port to listen on
-
-          [default: 53000]
-
-      --blocked-domains <BLOCKED_DOMAINS>
-          Domains to block from being resolved
-
-      --domain-blacklists <DOMAIN_BLACKLISTS>
-          Source URLs for domain lists to block from being resolved
-
-      --rewrite-a <REWRITE_A>
-          A `<domain>:<ip>` tuple that describes how to resolve a domain to a static IPv4 address. Can be passed multiple times, e.g. `--rewrite-a a.com:1.2.3.4 --rewrite-a b.com:5.6.7.8`.
-
-          Rewritten replies use a TTL of 60 seconds. The IPs can only be in IPv4 format as of now. The domains are not validated. Only `A` records are supported as of now.
-
-  -q, --quiet
-          Whether to disable logging
-
-      --no-caching
-          DNS response caching is enabled by default, pass this flag to disable it
-
-      --benchmark
-          Whether benchmark mode is enabled, ie. if forwarding should be skipped and to avoid network calls upstream
-
-      --resolution-delay-ms <RESOLUTION_DELAY_MS>
-          Milliseconds of resolution delay of DNS queries when `benchmarking = true`
-
-          [default: 500]
-
-  -r, --recording-folder <RECORDING_FOLDER>
-          Folder path to save DNS query recordings to
-
-  -h, --help
-          Print help (see a summary with '-h')
-
-  -V, --version
-          Print version
+```toml
+[general]
+bind_address = "0.0.0.0"   # address to listen on
+bind_port = 53000          # port to listen on
+quiet = false              # set to true to disable logging
+caching = true             # set to false to disable response caching
+benchmark = false          # skip forwarding and answer with a stub reply, to avoid network calls upstream
+resolution_delay_ms = 500  # delay of the stub reply when benchmark = true
+# recording_folder = "/tmp/rec"  # folder to save DNS query recordings to
 ```
 
-### Rewriting & Blocking Domains
+### Views, Rewriting & Blocking Domains
 
-Rewriting or blocking domains can happen in a couple different ways. A request for a blocked domain will be answered with a `NXDOMAIN` DNS response.
+Upstream, blocking and rewriting are configured per view in a TOML file passed with `--config`.
+A view applies to the clients whose source IP is in one of its `match` entries. An entry is a CIDR block or a single IPv4 or IPv6 address. The first matching view wins.
+A view without `match` is the default view and applies to every client that no other view matches.
 
-1. You can rewrite single domains to hard-coded IPv4 addressses. Only `A` records can be rewritten as of now; queries for other record types of a rewritten domain are not overwritten and get forwarded upstream.
-2. You can hard-code blocked domains
-3. You can pass an URL that resolves to a `text/plain` HTTP resource, similar to popular DNS blocklists online. Each listed domain name will be blocked.
+Without a config file, or with a config file that defines no views, a single default view applies to all clients.
+It forwards to `1.1.1.1:53` and neither blocks nor rewrites any domain.
+If a config file defines views but none of them is a default view, clients that match no view get a `REFUSED` response.
+
+```toml
+[[view]]
+name = "lan"
+match = ["192.168.1.0/24", "fd00::/8", "10.0.0.5"]
+upstream = "192.168.1.1:53"
+blocked_domains = ["example.com"]
+blocklists = ["https://raw.githubusercontent.com/hagezi/dns-blocklists/blob/main/share/ad-shield.txt"]
+rewrite_a = ["nas.home:192.168.1.10", "*.lab.home:192.168.1.20"]
+
+[[view]]
+name = "default"
+upstream = "1.1.1.1:53"
+```
 
 ```bash
-dns-block-tokio \
-  --rewrite-a google.com:8.8.8.8 \
-  --rewrite-a google.de:1.1.1.1 \
-  --domain-blacklists https://raw.githubusercontent.com/hagezi/dns-blocklists/blob/main/share/ad-shield.txt \
-  --domain-blacklists https://raw.githubusercontent.com/hagezi/dns-blocklists/blob/main/share/ad-shield-subdomains.txt \
-  --blocked-domains example.com
-  --blocked-domains example2.com
+dns-block-tokio --config config.toml
 ```
+
+- `upstream` is required and has the form `<ip>:<port>`.
+- `rewrite_a` rewrites a domain to a hard-coded IPv4 address. Wildcards like `*.a.com` match subdomains at any depth, but not `a.com`. Only `A` records are rewritten; other record types of a rewritten domain are forwarded upstream.
+- `blocked_domains` and `blocklists` block domains. A blocklist is a URL that resolves to a `text/plain` HTTP resource, similar to popular DNS blocklists online. A request for a blocked domain gets an `NXDOMAIN` response.
 
 ### Caching
 
-Caching is enabled by default and can be disabled by passing `--no-caching` when running `dns-block-tokio`.
+Caching is enabled by default and can be disabled with `caching = false` in the `[general]` table.
 When enabled, `dns-block-tokio` caches the DNS responses from your configured upstream relay based on the lowest time-to-live
 values across all resource records in the DNS reponse.
-
-## TODO
-
-- [ ] api: request builder for DNS queries & responses
-- [ ] bench
-  - every commit on `master` should trigger a benchmark suite that collects the typical benchmark data, posts the data to the repository/GH Pages and builds a website with the results in a graph
 
 ## Request Flow
 
@@ -161,3 +132,4 @@ Some reading material that was helpful:
 - https://datatracker.ietf.org/doc/html/rfc1035
 - https://github.com/EmilHernvall/dnsguide/blob/master/chapter1.md
 - https://blog.cloudflare.com/how-to-stop-running-out-of-ephemeral-ports-and-start-to-love-long-lived-connections/
+- `sudo tcpdump -ni any udp port 53000` to track incoming UDP packets

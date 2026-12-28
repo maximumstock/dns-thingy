@@ -1,56 +1,75 @@
 mod blocklist;
 mod cache;
 mod cli;
+mod config;
 mod domain_rewrite;
 mod recording;
 mod resolution;
+mod views;
 
 use cli::ServerArgs;
+use config::{Config, GeneralConfig};
 use futures::stream::{self, StreamExt};
 use http::{HeaderValue, Uri};
 use resolution::Resolver;
 use std::{sync::Arc, thread::available_parallelism};
 use tokio::{signal, task::JoinHandle};
+use views::{View, ViewTable};
 
 use dns::parser::DnsPacketBuffer;
 
 #[tokio::main]
 async fn main() {
-    let server_args = ServerArgs::from_env();
+    let args = ServerArgs::from_env();
+
+    let config = match Config::load(args.config.as_deref()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
 
     println!(
         "Started DNS blocker on {0}::{1} [benchmark={2}]",
-        server_args.bind_address, server_args.bind_port, server_args.benchmark,
+        config.general.bind_address, config.general.bind_port, config.general.benchmark,
     );
-    println!("Options {server_args:#?}");
+    println!("Options {:#?}", config.general);
 
     println!(
         "Number of Cores: {0}",
         available_parallelism().unwrap().get()
     );
 
-    start_server_with_acceptors(server_args, get_acceptor_pool_size()).await;
+    let views = build_views(&config).await;
+
+    start_server_with_acceptors(config.general, views, get_acceptor_pool_size()).await;
 }
 
-async fn start_server_with_acceptors(mut server_args: ServerArgs, num_acceptor_tasks: u8) {
+/// Builds the views from the config. Blocklist URLs are fetched here, once for each view.
+async fn build_views(config: &Config) -> ViewTable {
+    let mut views = Vec::with_capacity(config.view.len());
+    for view_config in &config.view {
+        // TODO: what about wildcard domain blocklist entries? Should *.<domain>.<tld> block any subdomain of <domain>.<tld>
+        // or should blocking <domain>.<tld> just imply blocking any subdomain as well?
+        let fetched = resolve_external_blocked_domains(&view_config.blocklists).await;
+        views.push(View::from_config(view_config, fetched));
+    }
+    ViewTable::new(views)
+}
+
+async fn start_server_with_acceptors(
+    config: GeneralConfig,
+    views: ViewTable,
+    num_acceptor_tasks: u8,
+) {
     let client_socket =
-        tokio::net::UdpSocket::bind((server_args.bind_address.clone(), server_args.bind_port))
+        tokio::net::UdpSocket::bind((config.bind_address.clone(), config.bind_port))
             .await
             .unwrap();
     let upstream_socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.unwrap();
 
-    // Extend the explicitly passed list of blocked domains with blocked domains fetched from remote repositories
-    // TODO: what about wildcard domain blocklist entries? Should *.<domain>.<tld> block any subdomain of <domain>.<tld>
-    // or should blocking <domain>.<tld> just imply blocking any subdomain as well?
-    let external_blocked_domains: Vec<String> =
-        resolve_external_blocked_domains(&server_args.domain_blacklists).await;
-    server_args
-        .blocked_domains
-        .extend_from_slice(&external_blocked_domains);
-
-    println!("{:?}", server_args.blocked_domains);
-
-    let resolver = Arc::new(Resolver::new(server_args, client_socket, upstream_socket));
+    let resolver = Arc::new(Resolver::new(config, views, client_socket, upstream_socket));
 
     let acceptor_task_handles: Vec<JoinHandle<_>> = (0..num_acceptor_tasks)
         .map(|_| {
@@ -62,6 +81,8 @@ async fn start_server_with_acceptors(mut server_args: ServerArgs, num_acceptor_t
                     let resolver = Arc::clone(&resolver);
                     let mut buffer: DnsPacketBuffer = [0u8; 512];
                     let (_, sender) = resolver.client_socket.recv_from(&mut buffer).await.unwrap();
+
+                    println!("Received {:?} bytes", 512);
 
                     // ...and then dispatches processing that UDP packet to an independent Tokio task, so that accepting and processing
                     // are decoupled and we don't block accepting new incoming UDP packets from being processed

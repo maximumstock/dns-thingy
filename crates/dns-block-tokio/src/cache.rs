@@ -53,20 +53,27 @@ impl RequestCache {
 
 #[derive(PartialEq, Eq, Clone, Debug, Hash)]
 pub(crate) struct CacheKey {
+    /// Index of the view that the request belongs to. Views can use different upstreams.
+    view: usize,
     record_type: RecordType,
     domain: String,
 }
 
 impl CacheKey {
-    pub fn new(record_type: RecordType, domain: String) -> Self {
+    pub fn new(view: usize, record_type: RecordType, domain: String) -> Self {
         CacheKey {
+            view,
             record_type,
             domain,
         }
     }
 
-    pub(crate) fn from_packet(packet: &DnsPacket) -> Self {
-        CacheKey::new(packet.question.r#type, packet.question.domain_name.clone())
+    pub(crate) fn from_packet(view: usize, packet: &DnsPacket) -> Self {
+        CacheKey::new(
+            view,
+            packet.question.r#type,
+            packet.question.domain_name.clone(),
+        )
     }
 }
 

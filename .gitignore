@@ -5,3 +5,5 @@
 query_packet*
 target
 releases
+
+config.toml

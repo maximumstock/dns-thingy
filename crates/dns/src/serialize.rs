@@ -79,6 +79,26 @@ pub fn generate_nx_response(id: u16) -> Result<DnsPacketBuffer, Box<dyn std::err
     Ok(packet)
 }
 
+/// Generates a header-only `REFUSED` response, e.g. for clients that match no view.
+pub fn generate_refused_response(id: u16) -> Result<DnsPacketBuffer, Box<dyn std::error::Error>> {
+    let flags = Flags {
+        response_code: ResponseCode::REFUSED.into(),
+        query: false,
+        ..Flags::default()
+    };
+
+    let header = Header {
+        request_id: id,
+        flags,
+        ..Header::default()
+    };
+
+    let mut packet = [0u8; 512];
+    let h: [u8; 12] = header.into();
+    packet[0..12].copy_from_slice(h.as_slice());
+    Ok(packet)
+}
+
 pub fn generate_response_with_answer(
     id: u16,
     response_code: ResponseCode,
@@ -109,8 +129,18 @@ mod tests {
     use crate::{
         parser::DnsParser,
         protocol::{answer::ResourceRecordData, record_type::RecordType},
-        serialize::generate_a_response,
+        serialize::{generate_a_response, generate_refused_response},
     };
+
+    #[test]
+    fn test_generate_refused_response() {
+        let buf = generate_refused_response(7).unwrap();
+
+        // The header-only reply has no question, so the parser cannot read it. Check the raw header.
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 7);
+        assert_eq!(buf[2] & 0x80, 0x80, "QR bit marks a response");
+        assert_eq!(buf[3] & 0x0F, 5, "RCODE is REFUSED");
+    }
 
     #[test]
     fn test_generate_a_response() {
