@@ -33,7 +33,7 @@
         packages = {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "dns-block-tokio"; # should match the binary name in Cargo.toml
-            version = "0.1.0";
+            version = "0.2.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
