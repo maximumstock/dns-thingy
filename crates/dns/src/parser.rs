@@ -221,9 +221,10 @@ impl<'a> DnsParser<'a> {
                 // so the remaining packet can be parsed. Instead of failing, we can mark this parsed resource record
                 // data as `Unknown`, so upstream doesn't know what is inside the resource record data field, but it
                 // still has all necessary information from the shared resource record header, which we parsed in `meta`.
-                println!(
-                    "[Debug]: Encountered unimplemented record type {:?}",
-                    unimplemented
+                tracing::debug!(
+                    record_type = ?unimplemented,
+                    len = meta.len,
+                    "unimplemented record type, skipping data"
                 );
                 self.advance(meta.len.into());
                 ResourceRecordData::Unknown
@@ -303,15 +304,15 @@ impl<'a> DnsParser<'a> {
 
         self.parse()?;
 
-        // dbg!("[Cache] Reducing ttl by {}s", seconds);
+        tracing::trace!(seconds, "reducing cached TTLs");
 
         // Update the TTL values by iterating through all recorded TTL value indices in the raw DNS packet buffer
         // and reduce the TTL by `ttl_reduction`.
         // This affects DNS resource record answers, authorities and additionals
-        // dbg!("[Cache] TTL indices {:?}", &self.answer_ttl_indices);
+        tracing::trace!(ttl_indices = ?self.answer_ttl_indices, "TTL indices");
         for &start_index in &self.answer_ttl_indices {
             let old_ttl = buf_copy[start_index..start_index + 4].collate() as u32;
-            // dbg!("[Cache] old TTL {}s at index {:?}", old_ttl, start_index);
+            tracing::trace!(old_ttl, index = start_index, "reducing TTL");
             let new_ttl = old_ttl.saturating_sub(seconds);
             buf_copy[start_index..start_index + 4]
                 .copy_from_slice(new_ttl.to_be_bytes().as_slice());

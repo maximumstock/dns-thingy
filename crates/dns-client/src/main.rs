@@ -1,6 +1,8 @@
 use dns::protocol::answer::ResourceRecordData;
 
 fn main() {
+    tracing_subscriber::fmt::init();
+
     let mut args = std::env::args();
     args.next();
     let domain = args.next().expect("Please specify a domain name");

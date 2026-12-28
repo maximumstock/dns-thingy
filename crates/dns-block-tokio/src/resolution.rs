@@ -10,16 +10,40 @@ use dns::{
     resolver::{relay_query_async, stub_response_with_delay},
     serialize::{generate_a_response, generate_nx_response, generate_refused_response},
 };
+use log::{error, info, warn};
 use tokio::{net::UdpSocket, sync::RwLock, time::Instant};
+use tracing::{Instrument, Span, info_span};
 
 use crate::{
     cache::{CacheKey, RequestCache},
     config::GeneralConfig,
-    views::ViewTable,
+    domain_rewrite::RewriteMatch,
+    views::{MatchReason, Selection, ViewTable},
 };
 
 /// TTL in seconds for locally generated replies to rewritten domains
 const REWRITE_TTL_SECONDS: u32 = 60;
+
+/// Marks the current request span as handled, with the given outcome.
+fn record_outcome(outcome: &'static str) {
+    Span::current().record("dns.outcome", outcome);
+}
+
+/// Records the chosen route and the reason for it on the route span and on the request span.
+fn record_route(route_span: &Span, route: &'static str, reason: &'static str) {
+    for span in [route_span, &Span::current()] {
+        span.record("dns.route", route);
+        span.record("dns.route.reason", reason);
+    }
+}
+
+/// Marks the current request span as failed, with the given outcome and error message.
+fn record_error(outcome: &'static str, message: &str) {
+    let span = Span::current();
+    span.record("dns.outcome", outcome);
+    span.record("error", true);
+    span.record("error.message", message);
+}
 
 pub struct Resolver {
     pub(crate) general: GeneralConfig,
@@ -48,8 +72,16 @@ impl Resolver {
     }
 
     pub async fn process(&self, client_packet: &DnsPacketBuffer, sender: &SocketAddr) {
-        let mut parser = DnsParser::new(client_packet);
-        let request_packet = parser.parse().unwrap();
+        let parse_result = info_span!("parse").in_scope(|| DnsParser::new(client_packet).parse());
+        if let Err(e) = &parse_result {
+            record_error("parse_error", &e.to_string());
+        }
+        let request_packet = parse_result.unwrap();
+
+        let span = Span::current();
+        span.record("dns.id", request_packet.header.request_id);
+        span.record("dns.qname", request_packet.question.domain_name.as_str());
+        span.record("dns.qtype", format!("{:?}", request_packet.question.r#type));
 
         if self.general.benchmark {
             handle_benchmark(
@@ -63,17 +95,53 @@ impl Resolver {
         }
 
         // Every client gets the rules of the first view that matches its source IP
-        let Some((view_id, view)) = self.views.select(sender.ip()) else {
+        let select_span = info_span!(
+            "view_select",
+            client.ip = %sender.ip(),
+            client.ip.canonical = %sender.ip().to_canonical(),
+            view.candidates = self.views.len(),
+            view.id = tracing::field::Empty,
+            view.name = tracing::field::Empty,
+            view.match.reason = tracing::field::Empty,
+            view.match.cidr = tracing::field::Empty,
+        );
+        let selected = select_span.in_scope(|| self.views.select(sender.ip()));
+        match &selected {
+            Some(Selection { id, view, reason }) => {
+                select_span.record("view.id", *id as u64);
+                select_span.record("view.name", view.name.as_str());
+                match reason {
+                    MatchReason::Cidr(cidr) => {
+                        select_span.record("view.match.reason", "cidr");
+                        select_span.record("view.match.cidr", cidr.to_string());
+                    }
+                    MatchReason::Default => {
+                        select_span.record("view.match.reason", "default");
+                    }
+                }
+            }
+            None => {
+                select_span.record("view.match.reason", "none");
+            }
+        }
+        let Some(Selection {
+            id: view_id, view, ..
+        }) = selected
+        else {
+            record_error("refused_no_view", "no matching view and no default view");
             if !self.general.quiet {
-                println!("Refusing request from {}: no matching view", sender.ip());
+                info!("Refusing request from {}: no matching view", sender.ip());
             }
             let reply = generate_refused_response(request_packet.header.request_id).unwrap();
             self.client_socket.send_to(&reply, sender).await.unwrap();
             return;
         };
 
+        span.record("view.id", view_id as u64);
+        span.record("view.name", view.name.as_str());
+
         if !self.general.quiet {
-            println!(
+            info!(
                 "Received {:?} query for {} from {} [view={}]",
                 request_packet.question.r#type,
                 request_packet.question.domain_name,
@@ -82,11 +150,42 @@ impl Resolver {
             );
         }
 
-        if request_packet.question.r#type == RecordType::A
-            && let Some(ip) = view
-                .domain_rewrites
-                .resolve(&request_packet.question.domain_name)
-        {
+        // Record why this query is rewritten, blocked, answered from cache or sent upstream
+        let domain = &request_packet.question.domain_name;
+        let is_a_query = request_packet.question.r#type == RecordType::A;
+        let route_span = info_span!(
+            "route",
+            rewrite.rules = view.domain_rewrites.len(),
+            rewrite.applicable = is_a_query,
+            rewrite.matched = tracing::field::Empty,
+            rewrite.rule = tracing::field::Empty,
+            rewrite.ip = tracing::field::Empty,
+            rewrite.skipped = tracing::field::Empty,
+            rewrite.would_match = tracing::field::Empty,
+            blocklist.size = view.blocked_domains.len(),
+            blocklist.matched = tracing::field::Empty,
+            dns.route = tracing::field::Empty,
+            dns.route.reason = tracing::field::Empty,
+        );
+        let rewrite = view.domain_rewrites.resolve(domain);
+        if is_a_query {
+            route_span.record("rewrite.matched", rewrite.is_some());
+            if let Some(m) = &rewrite {
+                route_span.record("rewrite.rule", m.rule.as_str());
+                route_span.record("rewrite.ip", m.ip.to_string());
+            }
+        } else if view.domain_rewrites.len() > 0 {
+            // Rewrites only apply to `A` queries. This shows when a rule exists but was skipped.
+            route_span.record("rewrite.skipped", "qtype_not_a");
+            route_span.record("rewrite.would_match", rewrite.is_some());
+        }
+        let rewrite = rewrite.filter(|_| is_a_query);
+        let blocked = view.blocked_domains.contains(domain);
+        route_span.record("blocklist.matched", blocked);
+
+        if let Some(RewriteMatch { ip, .. }) = rewrite {
+            record_route(&route_span, "rewrite", "rewrite rule matched");
+            record_outcome("rewritten");
             handle_rewrite(
                 &self.general,
                 &request_packet,
@@ -94,25 +193,39 @@ impl Resolver {
                 &self.client_socket,
                 sender,
             )
+            .instrument(info_span!("rewrite", rewrite.ip = %ip))
             .await;
-        } else if view
-            .blocked_domains
-            .contains(&request_packet.question.domain_name)
-        {
-            handle_filter(&self.general, &request_packet, &self.client_socket, sender).await;
+        } else if blocked {
+            record_route(&route_span, "blocked", "domain in view blocklist");
+            record_outcome("blocked");
+            handle_filter(&self.general, &request_packet, &self.client_socket, sender)
+                .instrument(info_span!("filter"))
+                .await;
         } else {
             let start = Instant::now();
 
             let cache_key = CacheKey::from_packet(view_id, &request_packet);
 
             // TODO: refactor into reply_from_cache & check out write() vs read() on RWLock
-            if self.general.caching
-                && let Some(dns_reply) = self
-                    .request_cache
+            let cache_span = info_span!(
+                "cache_lookup",
+                cache.enabled = self.general.caching,
+                cache.hit = tracing::field::Empty
+            );
+            let cached = if self.general.caching {
+                self.request_cache
                     .write()
                     .await
                     .get(cache_key.clone(), request_packet.header.request_id)
-            {
+            } else {
+                None
+            };
+            cache_span.record("cache.hit", cached.is_some());
+            drop(cache_span);
+
+            if let Some(dns_reply) = cached {
+                record_route(&route_span, "cache", "cache hit");
+                record_outcome("cache_hit");
                 self.client_socket
                     .send_to(&dns_reply, sender)
                     .await
@@ -121,7 +234,7 @@ impl Resolver {
                 // todo: record cache hit
 
                 if !self.general.quiet {
-                    println!(
+                    info!(
                         "[Cache Hit] Handled {:?} query for {} [view={}] [{}ms]",
                         request_packet.question.r#type,
                         request_packet.question.domain_name,
@@ -144,10 +257,32 @@ impl Resolver {
 
             // We send the incoming client DNS packet to the configured relay DNS server via `relay_socket` and get back
             // a DNS response as a raw `DnsPacketBuffer` or an error.
-            match relay_query_async(client_packet, view.upstream, &self.upstream_socket).await {
+            let (route_reason, upstream_reason) = if self.general.caching {
+                ("no rewrite or block match, cache miss", "cache_miss")
+            } else {
+                (
+                    "no rewrite or block match, cache disabled",
+                    "cache_disabled",
+                )
+            };
+            record_route(&route_span, "upstream", route_reason);
+            let upstream_span = info_span!(
+                "upstream_resolve",
+                upstream.addr = %view.upstream,
+                upstream.reason = upstream_reason,
+                latency_ms = tracing::field::Empty,
+                reply.rcode = tracing::field::Empty,
+            );
+            let upstream_result =
+                relay_query_async(client_packet, view.upstream, &self.upstream_socket)
+                    .instrument(upstream_span.clone())
+                    .await;
+            upstream_span.record("latency_ms", start.elapsed().as_millis() as u64);
+            match upstream_result {
                 Ok(reply_buffer) => {
                     // todo: limit the number of times we need to parse DNS packets
                     let reply_packet = DnsParser::new(&reply_buffer).parse().unwrap();
+                    upstream_span.record("reply.rcode", reply_packet.header.flags.response_code);
                     let unique_request_key = RequestKey::from_packet(view_id, &reply_packet);
                     let request_data = self
                         .request_associations
@@ -186,7 +321,8 @@ impl Resolver {
 
                             // TODO: use request packet to do this logging instead of parsing the reply
                             if !self.general.quiet {
-                                println!(
+                                record_outcome("resolved");
+                                info!(
                                     "Handled {:?} query for {} [view={}] [{}ms]",
                                     reply_packet.question.r#type,
                                     reply_packet.question.domain_name,
@@ -206,13 +342,18 @@ impl Resolver {
                             //    Later, when reading the upstream DNS server reply, we'd remove from the hashmap,
                             //    leaving all but the first DNS requests without an entry in the hashmap, which means
                             //    we don't know where to send data to.
-                            eprintln!("No matching sender address for {:?}", unique_request_key);
+                            record_error(
+                                "no_matching_sender",
+                                &format!("no matching sender address for {unique_request_key:?}"),
+                            );
+                            warn!("No matching sender address for {:?}", unique_request_key);
                         }
                     }
                 }
                 Err(e) => {
                     // TODO: handle error: divide into retry/transient and non-retry cases
-                    dbg!(e);
+                    record_error("upstream_error", &e.to_string());
+                    error!("Upstream query to {} failed: {e}", view.upstream);
                 }
             }
         }
@@ -256,7 +397,7 @@ pub async fn handle_filter(
     sender: &std::net::SocketAddr,
 ) {
     if !general.quiet {
-        println!(
+        info!(
             "Blocking request for {:?}",
             request_packet.question.domain_name
         );
@@ -273,7 +414,7 @@ pub async fn handle_rewrite(
     sender: &std::net::SocketAddr,
 ) {
     if !general.quiet {
-        println!(
+        info!(
             "Rewriting request for {:?} to {}",
             request_packet.question.domain_name, ip
         );

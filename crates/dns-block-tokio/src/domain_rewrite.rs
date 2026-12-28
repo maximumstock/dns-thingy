@@ -14,6 +14,14 @@ pub(crate) enum DomainRewriteError {
     IpInvalid(String),
 }
 
+/// A matched rewrite rule.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RewriteMatch {
+    pub(crate) ip: Ipv4Addr,
+    /// The configured pattern that matched, e.g. `nas.home` or `*.lab.home`
+    pub(crate) rule: String,
+}
+
 /// Lookup table for domain rewrites, supporting exact and `*.suffix` wildcard rules.
 ///
 /// Wildcards match subdomains at any depth but not the apex domain itself.
@@ -39,15 +47,27 @@ impl FromIterator<DomainRewrite> for DomainRewrites {
 }
 
 impl DomainRewrites {
-    pub(crate) fn resolve(&self, domain: &str) -> Option<Ipv4Addr> {
+    /// Returns the number of configured rules.
+    pub(crate) fn len(&self) -> usize {
+        self.exact.len() + self.wildcard.len()
+    }
+
+    pub(crate) fn resolve(&self, domain: &str) -> Option<RewriteMatch> {
         if let Some(ip) = self.exact.get(domain) {
-            return Some(*ip);
+            return Some(RewriteMatch {
+                ip: *ip,
+                rule: domain.to_string(),
+            });
         }
 
         // Left-to-right yields the longest (most specific) suffix first
-        domain
-            .match_indices('.')
-            .find_map(|(i, _)| self.wildcard.get(&domain[i + 1..]).copied())
+        domain.match_indices('.').find_map(|(i, _)| {
+            let suffix = &domain[i + 1..];
+            self.wildcard.get(suffix).map(|ip| RewriteMatch {
+                ip: *ip,
+                rule: format!("*.{suffix}"),
+            })
+        })
     }
 }
 
@@ -139,15 +159,34 @@ mod test {
             "exact.domain.com:3.3.3.3",
         ]);
         let ip = |a| Some(Ipv4Addr::new(a, a, a, a));
+        let r = |domain: &str| r.resolve(domain).map(|m| m.ip);
 
-        assert_eq!(r.resolve("a.domain.com"), ip(1));
-        assert_eq!(r.resolve("x.y.domain.com"), ip(1));
-        assert_eq!(r.resolve("a.b.domain.com"), ip(2));
-        assert_eq!(r.resolve("exact.domain.com"), ip(3));
-        assert_eq!(r.resolve("domain.com"), None);
-        assert_eq!(r.resolve("b.domain.com"), ip(1));
-        assert_eq!(r.resolve("xdomain.com"), None);
-        assert_eq!(r.resolve("other.com"), None);
+        assert_eq!(r("a.domain.com"), ip(1));
+        assert_eq!(r("x.y.domain.com"), ip(1));
+        assert_eq!(r("a.b.domain.com"), ip(2));
+        assert_eq!(r("exact.domain.com"), ip(3));
+        assert_eq!(r("domain.com"), None);
+        assert_eq!(r("b.domain.com"), ip(1));
+        assert_eq!(r("xdomain.com"), None);
+        assert_eq!(r("other.com"), None);
+    }
+
+    #[test]
+    fn test_resolve_reports_matching_rule() {
+        let r = rewrites(&[
+            "*.domain.com:1.1.1.1",
+            "*.b.domain.com:2.2.2.2",
+            "exact.domain.com:3.3.3.3",
+        ]);
+        let rule = |d: &str| r.resolve(d).map(|m| m.rule);
+        assert_eq!(rule("a.domain.com").as_deref(), Some("*.domain.com"));
+        assert_eq!(rule("a.b.domain.com").as_deref(), Some("*.b.domain.com"));
+        assert_eq!(
+            rule("exact.domain.com").as_deref(),
+            Some("exact.domain.com")
+        );
+        assert_eq!(rule("domain.com"), None);
+        assert_eq!(r.len(), 3);
     }
 
     #[test]

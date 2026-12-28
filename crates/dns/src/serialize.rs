@@ -52,6 +52,11 @@ pub fn generate_a_response(
     out.extend_from_slice(&ipv4.octets());
 
     if out.len() > 512 {
+        tracing::warn!(
+            domain,
+            len = out.len(),
+            "generated A response exceeds 512 bytes"
+        );
         return Err("generated A response exceeds 512 bytes".into());
     }
 

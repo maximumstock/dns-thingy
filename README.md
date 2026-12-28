@@ -29,6 +29,38 @@ on port `53000` as well. Optionally, use `-p 53:53000` to map your local port `5
 
 At that point `dns-block-tokio` can answer DNS queries, ie. `dig google.com @127.0.0.1 @53000`.
 
+### Tracing (Jaeger)
+
+`dns-block-tokio` exports OpenTelemetry traces via OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Without it, tracing export is off.
+To inspect traces locally, start a Jaeger all-in-one container and point the server at it:
+
+```bash
+docker run --rm --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/all-in-one:latest
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run --bin dns-block-tokio
+dig google.com @127.0.0.1 -p 53000
+```
+
+Then open <http://localhost:16686> and select the service `dns-thingy`. If `dns-block-tokio` itself runs in Docker,
+use `OTEL_EXPORTER_OTLP_ENDPOINT=http://host.docker.internal:4318` instead.
+
+Each request produces one `dns.request` trace with the attributes `client.addr`, `dns.id`, `dns.qname`, `dns.qtype`, `view.name` and
+`dns.outcome` (`resolved`, `cache_hit`, `blocked`, `rewritten`, `refused_no_view`, `parse_error`, `upstream_error`, `no_matching_sender`).
+Failed requests also carry `error=true` and `error.message`. The attributes `view.id`, `dns.route` (`rewrite`, `blocked`, `cache`, `upstream`)
+and `dns.route.reason` explain how the request was handled. Child spans are:
+
+- `parse`
+- `view_select`: `client.ip`, `client.ip.canonical`, `view.candidates`, `view.id`, `view.name`, `view.match.reason` (`cidr`, `default`, `none`) and `view.match.cidr`.
+- `route`: why the request was rewritten, blocked or looked up. It has `rewrite.rules`, `rewrite.applicable` (rewrites apply to `A` queries only),
+  `rewrite.matched`, `rewrite.rule`, `rewrite.ip`, `rewrite.skipped` and `rewrite.would_match` (a rule exists but the query type is not `A`),
+  `blocklist.size`, `blocklist.matched`, `dns.route` and `dns.route.reason`.
+- `rewrite` and `filter`
+- `cache_lookup`: `cache.enabled` and `cache.hit`.
+- `upstream_resolve`: `upstream.addr`, `upstream.reason` (`cache_miss`, `cache_disabled`), `latency_ms` and `reply.rcode`.
+
+Log output uses the `log` facade. Set `RUST_LOG` (for example `RUST_LOG=debug`) to change the log level.
+The `dns` library crate emits `tracing` events and a `relay_query` span (`upstream.addr`, `response.bytes`) inside `upstream_resolve`.
+Upstream send and receive failures show up there as `error` events. Parser details such as skipped record types appear with `RUST_LOG=info,dns=debug`.
+
 ## Configuration
 
 All options live in a TOML config file. The only command-line flag is `--config <path>`.

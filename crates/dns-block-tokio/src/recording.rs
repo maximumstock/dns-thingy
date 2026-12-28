@@ -16,7 +16,7 @@ async fn _setup_query_recorder(file_path: &Option<String>) -> Arc<Option<RwLock<
     // which writes out the data
     if let Some(path) = file_path {
         tokio::fs::create_dir_all(Path::new(path)).await.unwrap();
-        println!("Recording queries to {path}");
+        log::info!("Recording queries to {path}");
     }
 
     Arc::new({

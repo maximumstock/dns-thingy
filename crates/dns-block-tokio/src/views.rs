@@ -38,9 +38,27 @@ impl View {
         self.cidrs.is_empty()
     }
 
-    fn matches(&self, ip: IpAddr) -> bool {
-        self.cidrs.iter().any(|cidr| cidr.contains(&ip))
+    /// Returns the first CIDR of this view that contains the IP.
+    fn matching_cidr(&self, ip: IpAddr) -> Option<IpNet> {
+        self.cidrs.iter().find(|cidr| cidr.contains(&ip)).copied()
     }
+}
+
+/// Why a view was selected for a client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MatchReason {
+    /// The client IP is inside this CIDR of the selected view.
+    Cidr(IpNet),
+    /// No CIDR matched, so the default view applies.
+    Default,
+}
+
+/// The result of selecting a view for a client.
+#[derive(Debug)]
+pub(crate) struct Selection<'a> {
+    pub id: usize,
+    pub view: &'a View,
+    pub reason: MatchReason,
 }
 
 #[derive(Debug)]
@@ -53,20 +71,36 @@ impl ViewTable {
         Self { views }
     }
 
-    /// Returns the index and the view for a client IP. The first view with a matching CIDR wins.
+    /// Returns the number of configured views.
+    pub fn len(&self) -> usize {
+        self.views.len()
+    }
+
+    /// Returns the selected view and the reason for a client IP. The first view with a matching CIDR wins.
     /// The default view applies if no CIDR matches. `None` means the client matches no view.
-    pub fn select(&self, client: IpAddr) -> Option<(usize, &View)> {
+    pub fn select(&self, client: IpAddr) -> Option<Selection<'_>> {
         // `::ffff:a.b.c.d` must match IPv4 CIDRs
         let client = client.to_canonical();
         self.views
             .iter()
             .enumerate()
-            .find(|(_, view)| view.matches(client))
+            .find_map(|(id, view)| {
+                view.matching_cidr(client).map(|cidr| Selection {
+                    id,
+                    view,
+                    reason: MatchReason::Cidr(cidr),
+                })
+            })
             .or_else(|| {
                 self.views
                     .iter()
                     .enumerate()
                     .find(|(_, view)| view.is_default())
+                    .map(|(id, view)| Selection {
+                        id,
+                        view,
+                        reason: MatchReason::Default,
+                    })
             })
     }
 }
@@ -75,7 +109,7 @@ impl ViewTable {
 mod test {
     use std::net::IpAddr;
 
-    use super::{View, ViewTable};
+    use super::{MatchReason, View, ViewTable};
     use crate::config::Config;
 
     const FULL: &str = r#"
@@ -110,7 +144,27 @@ mod test {
     fn selected(table: &ViewTable, ip: &str) -> Option<String> {
         table
             .select(ip.parse::<IpAddr>().unwrap())
-            .map(|(_, v)| v.name.clone())
+            .map(|s| s.view.name.clone())
+    }
+
+    fn reason(table: &ViewTable, ip: &str) -> Option<MatchReason> {
+        table
+            .select(ip.parse::<IpAddr>().unwrap())
+            .map(|s| s.reason)
+    }
+
+    #[test]
+    fn test_match_reason() {
+        let table = table(FULL);
+        assert_eq!(
+            reason(&table, "192.168.1.7"),
+            Some(MatchReason::Cidr("192.168.1.0/24".parse().unwrap()))
+        );
+        assert_eq!(
+            reason(&table, "::ffff:192.168.50.1"),
+            Some(MatchReason::Cidr("192.168.50.0/24".parse().unwrap()))
+        );
+        assert_eq!(reason(&table, "10.0.0.1"), Some(MatchReason::Default));
     }
 
     #[test]
@@ -158,6 +212,7 @@ mod test {
             "#,
         );
         assert_eq!(selected(&table, "10.0.0.1"), None);
+        assert_eq!(reason(&table, "10.0.0.1"), None);
     }
 
     #[test]
@@ -198,7 +253,7 @@ mod test {
                 .collect(),
         );
         for ip in ["10.0.0.1", "127.0.0.1", "2001:db8::1", "::ffff:192.168.1.1"] {
-            let (_, view) = table.select(ip.parse().unwrap()).unwrap();
+            let view = table.select(ip.parse().unwrap()).unwrap().view;
             assert_eq!(view.name, "default", "{ip}");
             assert!(view.blocked_domains.is_empty());
             assert_eq!(view.domain_rewrites.resolve("example.com"), None);
@@ -223,13 +278,13 @@ mod test {
     #[test]
     fn test_view_rules_are_applied() {
         let table = table(FULL);
-        let (_, lan) = table.select("192.168.1.7".parse().unwrap()).unwrap();
+        let lan = table.select("192.168.1.7".parse().unwrap()).unwrap().view;
         assert!(lan.blocked_domains.contains("ads.example"));
         assert_eq!(
-            lan.domain_rewrites.resolve("x.lab.home"),
+            lan.domain_rewrites.resolve("x.lab.home").map(|m| m.ip),
             Some("192.168.1.20".parse().unwrap())
         );
-        let (_, guest) = table.select("192.168.50.1".parse().unwrap()).unwrap();
+        let guest = table.select("192.168.50.1".parse().unwrap()).unwrap().view;
         assert!(guest.blocked_domains.is_empty());
         assert_eq!(guest.domain_rewrites.resolve("nas.home"), None);
     }

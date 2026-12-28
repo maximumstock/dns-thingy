@@ -16,3 +16,10 @@ reqwest = "0.13.4"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 ipnet = { version = "2.11", features = ["serde"] }
+log = "0.4.35"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+tracing-opentelemetry = "0.34.0"
+opentelemetry = "0.33.1"
+opentelemetry_sdk = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }

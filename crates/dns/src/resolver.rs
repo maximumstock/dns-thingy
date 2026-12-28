@@ -1,5 +1,7 @@
 use std::{net::UdpSocket, time::Duration};
 
+use tracing::{error, instrument};
+
 use crate::{
     parser::{DnsPacketBuffer, DnsParser, encode_domain_name},
     protocol::answer::ResourceRecord,
@@ -17,13 +19,13 @@ pub fn resolve_domain(
 
     let request = generate_request(domain, id);
     if let Err(e) = socket.send_to(&request, dns) {
-        println!("Failed to send request for {domain} to {dns:?}: {e:?}");
+        error!(domain, dns, error = %e, "failed to send request");
         return Err(e.into());
     }
 
     let mut response = [0; 512];
     let (_, _) = socket.recv_from(&mut response).map_err(|e| {
-        println!("Failed to receive response for {domain} from {dns:?}: {e:?}");
+        error!(domain, dns, error = %e, "failed to receive response");
         e
     })?;
 
@@ -32,6 +34,7 @@ pub fn resolve_domain(
 }
 
 #[allow(unused)]
+#[instrument(level = "debug", skip_all, fields(domain, dns))]
 async fn resolve_domain_async(
     domain: &str,
     dns: &str,
@@ -40,13 +43,13 @@ async fn resolve_domain_async(
 ) -> Result<(Vec<ResourceRecord>, [u8; 512]), Box<dyn std::error::Error + Send + Sync>> {
     let request = generate_request(domain, id);
     if let Err(e) = socket.send_to(&request, dns).await {
-        println!("Failed to send request for {domain} to {dns:?}: {e:?}");
+        error!(domain, dns, error = %e, "failed to send request");
         return Err(e.into());
     }
 
     let mut response = [0; 512];
     let (_, _) = socket.recv_from(&mut response).await.map_err(|e| {
-        println!("Failed to receive response for {domain} from {dns:?}: {e:?}");
+        error!(domain, dns, error = %e, "failed to receive response");
         e
     })?;
 
@@ -56,21 +59,27 @@ async fn resolve_domain_async(
 
 /// Asynchronously send the incoming raw DNS packet to the relay DNS server and
 /// pipes the response back to the originating socket.
+#[instrument(
+    name = "relay_query",
+    skip_all,
+    fields(upstream.addr = %upstream_dns, response.bytes = tracing::field::Empty)
+)]
 pub async fn relay_query_async(
     original_query: &DnsPacketBuffer,
     upstream_dns: std::net::SocketAddr,
     socket: &tokio::net::UdpSocket,
 ) -> Result<DnsPacketBuffer, Box<dyn std::error::Error + Send + Sync>> {
     if let Err(e) = socket.send_to(original_query, upstream_dns).await {
-        println!("Failed to send request to {upstream_dns:?}: {e:?}");
+        error!(error = %e, "failed to send request to upstream");
         return Err(e.into());
     }
 
     let mut response = [0; 512];
-    let (_, _) = socket.recv_from(&mut response).await.map_err(|e| {
-        println!("Failed to receive response from {upstream_dns:?}: {e:?}");
+    let (received, _) = socket.recv_from(&mut response).await.map_err(|e| {
+        error!(error = %e, "failed to receive response from upstream");
         e
     })?;
+    tracing::Span::current().record("response.bytes", received);
 
     Ok(response)
 }

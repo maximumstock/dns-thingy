@@ -5,15 +5,18 @@ mod config;
 mod domain_rewrite;
 mod recording;
 mod resolution;
+mod telemetry;
 mod views;
 
 use cli::ServerArgs;
 use config::{Config, GeneralConfig};
 use futures::stream::{self, StreamExt};
 use http::{HeaderValue, Uri};
+use log::{debug, error, info, warn};
 use resolution::Resolver;
 use std::{sync::Arc, thread::available_parallelism};
 use tokio::{signal, task::JoinHandle};
+use tracing::{Instrument, info_span, instrument};
 use views::{View, ViewTable};
 
 use dns::parser::DnsPacketBuffer;
@@ -21,22 +24,23 @@ use dns::parser::DnsPacketBuffer;
 #[tokio::main]
 async fn main() {
     let args = ServerArgs::from_env();
+    let tracer_provider = telemetry::init();
 
     let config = match Config::load(args.config.as_deref()) {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("{e}");
+            error!("{e}");
             std::process::exit(1);
         }
     };
 
-    println!(
+    info!(
         "Started DNS blocker on {0}::{1} [benchmark={2}]",
         config.general.bind_address, config.general.bind_port, config.general.benchmark,
     );
-    println!("Options {:#?}", config.general);
+    info!("Options {:#?}", config.general);
 
-    println!(
+    info!(
         "Number of Cores: {0}",
         available_parallelism().unwrap().get()
     );
@@ -44,15 +48,24 @@ async fn main() {
     let views = build_views(&config).await;
 
     start_server_with_acceptors(config.general, views, get_acceptor_pool_size()).await;
+
+    if let Some(provider) = tracer_provider
+        && let Err(e) = provider.shutdown()
+    {
+        error!("Failed to flush traces on shutdown: {e}");
+    }
 }
 
 /// Builds the views from the config. Blocklist URLs are fetched here, once for each view.
+#[instrument(skip_all)]
 async fn build_views(config: &Config) -> ViewTable {
     let mut views = Vec::with_capacity(config.view.len());
     for view_config in &config.view {
         // TODO: what about wildcard domain blocklist entries? Should *.<domain>.<tld> block any subdomain of <domain>.<tld>
         // or should blocking <domain>.<tld> just imply blocking any subdomain as well?
-        let fetched = resolve_external_blocked_domains(&view_config.blocklists).await;
+        let fetched = resolve_external_blocked_domains(&view_config.blocklists)
+            .instrument(info_span!("view_blocklists", view.name = %view_config.name))
+            .await;
         views.push(View::from_config(view_config, fetched));
     }
     ViewTable::new(views)
@@ -84,17 +97,34 @@ async fn start_server_with_acceptors(
 
                     // ...and then dispatches processing that UDP packet to an independent Tokio task, so that accepting and processing
                     // are decoupled and we don't block accepting new incoming UDP packets from being processed
-                    tokio::spawn(async move {
-                        resolver.process(&buffer, &sender).await;
-                    });
+                    let span = info_span!(
+                        "dns.request",
+                        client.addr = %sender,
+                        dns.id = tracing::field::Empty,
+                        dns.qname = tracing::field::Empty,
+                        dns.qtype = tracing::field::Empty,
+                        view.id = tracing::field::Empty,
+                        view.name = tracing::field::Empty,
+                        dns.route = tracing::field::Empty,
+                        dns.route.reason = tracing::field::Empty,
+                        dns.outcome = tracing::field::Empty,
+                        error = tracing::field::Empty,
+                        error.message = tracing::field::Empty,
+                    );
+                    tokio::spawn(
+                        async move {
+                            resolver.process(&buffer, &sender).await;
+                        }
+                        .instrument(span),
+                    );
                 }
             })
         })
         .collect();
 
     match signal::ctrl_c().await {
-        Ok(_) => println!("Received SIGINT, shutting down gracefully..."),
-        Err(e) => eprintln!("Error when handling SIGINT {e}"),
+        Ok(_) => info!("Received SIGINT, shutting down gracefully..."),
+        Err(e) => error!("Error when handling SIGINT {e}"),
     };
 
     for handle in acceptor_task_handles {
@@ -102,6 +132,7 @@ async fn start_server_with_acceptors(
     }
 }
 
+#[instrument(skip_all, fields(urls = domain_blacklist_uris.len()))]
 async fn resolve_external_blocked_domains(domain_blacklist_uris: &[String]) -> Vec<String> {
     let valid_uris = domain_blacklist_uris
         .iter()
@@ -123,7 +154,7 @@ async fn resolve_external_blocked_domains(domain_blacklist_uris: &[String]) -> V
                             .unwrap()
                             .starts_with("text/plain")
                     {
-                        eprintln!(
+                        warn!(
                             "Fetching blocked domains from {} failed",
                             response.url().as_str()
                         );
@@ -136,7 +167,7 @@ async fn resolve_external_blocked_domains(domain_blacklist_uris: &[String]) -> V
                     match body {
                         Ok(text) => Some(async { (url, text) }),
                         Err(err) => {
-                            eprintln!(
+                            warn!(
                                 "Fetching blocked domains from {} failed: {:?}",
                                 err.url().unwrap(),
                                 err
@@ -146,7 +177,7 @@ async fn resolve_external_blocked_domains(domain_blacklist_uris: &[String]) -> V
                     }
                 }
                 Err(err) => {
-                    eprintln!(
+                    warn!(
                         "Fetching blocked domains from {} failed: {:?}",
                         err.url().unwrap(),
                         err
@@ -164,11 +195,7 @@ async fn resolve_external_blocked_domains(domain_blacklist_uris: &[String]) -> V
         .flat_map(|(url, body)| {
             let domains = blocklist::parse_blocklist(&body);
 
-            println!(
-                "[Debug] Loaded {} blocked domains from {}",
-                domains.len(),
-                url
-            );
+            debug!("Loaded {} blocked domains from {}", domains.len(), url);
 
             domains
         })

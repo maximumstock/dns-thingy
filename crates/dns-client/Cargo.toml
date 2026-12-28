@@ -7,3 +7,4 @@ edition = "2024"
 
 [dependencies]
 dns = { path = "../dns" }
+tracing-subscriber = "0.3.24"
