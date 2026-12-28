@@ -82,8 +82,6 @@ async fn start_server_with_acceptors(
                     let mut buffer: DnsPacketBuffer = [0u8; 512];
                     let (_, sender) = resolver.client_socket.recv_from(&mut buffer).await.unwrap();
 
-                    println!("Received {:?} bytes", 512);
-
                     // ...and then dispatches processing that UDP packet to an independent Tokio task, so that accepting and processing
                     // are decoupled and we don't block accepting new incoming UDP packets from being processed
                     tokio::spawn(async move {
