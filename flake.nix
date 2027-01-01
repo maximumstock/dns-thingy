@@ -37,9 +37,9 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
-            # Only if you need system libraries, e.g. for openssl-sys:
-            # nativeBuildInputs = [ pkgs.pkg-config ];
-            # buildInputs = [ pkgs.openssl ];
+            # nixpkgs forces system libraries by default (AWS_LC_SYS_USE_SYSTEM=1).
+            # aws-lc-sys must build its bundled AWS-LC, as before the flake update.
+            dontCargoUseSystemLibs = true;
 
             meta.mainProgram = "dns-block-tokio";
           };
