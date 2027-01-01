@@ -1,7 +1,7 @@
 use std::{
-    collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use dns::{
@@ -23,6 +23,9 @@ use crate::{
 
 /// TTL in seconds for locally generated replies to rewritten domains
 const REWRITE_TTL_SECONDS: u32 = 60;
+
+/// Maximum time to wait for an upstream DNS server to reply
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Marks the current request span as handled, with the given outcome.
 fn record_outcome(outcome: &'static str) {
@@ -47,27 +50,18 @@ fn record_error(outcome: &'static str, message: &str) {
 
 pub struct Resolver {
     pub(crate) general: GeneralConfig,
-    pub(crate) request_associations: Arc<RwLock<RequestAssociationMap>>,
     pub(crate) request_cache: Arc<RwLock<RequestCache>>,
     pub(crate) views: Arc<ViewTable>,
     pub(crate) client_socket: UdpSocket,
-    pub(crate) upstream_socket: UdpSocket,
 }
 
 impl Resolver {
-    pub fn new(
-        general: GeneralConfig,
-        views: ViewTable,
-        client_socket: UdpSocket,
-        upstream_socket: UdpSocket,
-    ) -> Self {
+    pub fn new(general: GeneralConfig, views: ViewTable, client_socket: UdpSocket) -> Self {
         Self {
-            request_associations: Default::default(),
             request_cache: Arc::new(RwLock::new(RequestCache::new())),
             views: Arc::new(views),
             general,
             client_socket,
-            upstream_socket,
         }
     }
 
@@ -246,16 +240,7 @@ impl Resolver {
                 return;
             }
 
-            // Create a unqiue key that identifies the query, store it in a shared hashmap and
-            // pass it to `handle_resolution` so it can later lookup who to send it to.
-            let sender_key = RequestKey::from_packet(view_id, &request_packet);
-
-            self.request_associations.write().await.insert(
-                sender_key.clone(),
-                (*sender, request_packet, start, cache_key.clone()),
-            );
-
-            // We send the incoming client DNS packet to the configured relay DNS server via `relay_socket` and get back
+            // We send the incoming client DNS packet to the configured relay DNS server and get back
             // a DNS response as a raw `DnsPacketBuffer` or an error.
             let (route_reason, upstream_reason) = if self.general.caching {
                 ("no rewrite or block match, cache miss", "cache_miss")
@@ -273,81 +258,59 @@ impl Resolver {
                 latency_ms = tracing::field::Empty,
                 reply.rcode = tracing::field::Empty,
             );
-            let upstream_result =
-                relay_query_async(client_packet, view.upstream, &self.upstream_socket)
-                    .instrument(upstream_span.clone())
-                    .await;
+            let upstream_result = relay_query_async(client_packet, view.upstream, UPSTREAM_TIMEOUT)
+                .instrument(upstream_span.clone())
+                .await;
             upstream_span.record("latency_ms", start.elapsed().as_millis() as u64);
             match upstream_result {
                 Ok(reply_buffer) => {
                     // todo: limit the number of times we need to parse DNS packets
-                    let reply_packet = DnsParser::new(&reply_buffer).parse().unwrap();
+                    let reply_packet = match DnsParser::new(&reply_buffer).parse() {
+                        Ok(packet) => packet,
+                        Err(e) => {
+                            record_error("upstream_invalid_reply", &e.to_string());
+                            error!("Invalid reply from upstream {}: {e}", view.upstream);
+                            return;
+                        }
+                    };
                     upstream_span.record("reply.rcode", reply_packet.header.flags.response_code);
-                    let unique_request_key = RequestKey::from_packet(view_id, &reply_packet);
-                    let request_data = self
-                        .request_associations
-                        .write()
+
+                    if reply_packet.header.request_id != request_packet.header.request_id {
+                        record_error(
+                            "upstream_id_mismatch",
+                            "upstream reply id does not match request id",
+                        );
+                        warn!(
+                            "Upstream {} replied with a mismatching request id",
+                            view.upstream
+                        );
+                        return;
+                    }
+
+                    // Send the upstream DNS reply to the client that sent the DNS query. We use the
+                    // socket that accepted the query, so that the client does not invalidate our
+                    // response because of a port mismatch.
+                    self.client_socket
+                        .send_to(&reply_buffer, sender)
                         .await
-                        .remove(&unique_request_key);
+                        .unwrap();
 
-                    match request_data {
-                        Some((client_address, request_packet, _started_at, cache_key)) => {
-                            assert_eq!(
-                                reply_packet.question.domain_name,
-                                request_packet.question.domain_name
-                            );
-                            assert_eq!(
-                                reply_packet.header.request_id,
-                                request_packet.header.request_id
-                            );
+                    if self.general.caching {
+                        self.request_cache
+                            .write()
+                            .await
+                            .set(cache_key, reply_buffer);
+                    }
 
-                            // Send the upstream DNS reply to the original client that sent the DNS query.
-                            // We need to use the same client that we used to accept the client's query, so that
-                            // the client does not invalidate our response because of a port mismatch, since
-                            // any other socket would not be on the DNS listening port.
-                            self.client_socket
-                                .send_to(&reply_buffer, client_address)
-                                .await
-                                .unwrap();
-
-                            // todo: record handled response metric
-
-                            if self.general.caching {
-                                self.request_cache
-                                    .write()
-                                    .await
-                                    .set(cache_key, reply_buffer);
-                            }
-
-                            // TODO: use request packet to do this logging instead of parsing the reply
-                            if !self.general.quiet {
-                                record_outcome("resolved");
-                                info!(
-                                    "Handled {:?} query for {} [view={}] [{}ms]",
-                                    reply_packet.question.r#type,
-                                    reply_packet.question.domain_name,
-                                    view.name,
-                                    start.elapsed().as_millis()
-                                );
-                            }
-                        }
-                        None => {
-                            // TODO: We seem to be running into this branch, which I don't think we should, ever.
-                            // For the request-association table, we only ever insert & remove in one specific place,
-                            // so if a key is missing and we end up in this branch, we either:
-                            // 1) never inserted it to begin with. Since we insert a request key unconditionally on every
-                            //    packet process step, this can't be it.
-                            // 2) already removed it before retrieving it again. If the same DNS request is processed
-                            //    more than once, then the hashmap would still only contain one element, since its hashmap.
-                            //    Later, when reading the upstream DNS server reply, we'd remove from the hashmap,
-                            //    leaving all but the first DNS requests without an entry in the hashmap, which means
-                            //    we don't know where to send data to.
-                            record_error(
-                                "no_matching_sender",
-                                &format!("no matching sender address for {unique_request_key:?}"),
-                            );
-                            warn!("No matching sender address for {:?}", unique_request_key);
-                        }
+                    if !self.general.quiet {
+                        record_outcome("resolved");
+                        info!(
+                            "Handled {:?} query for {} [view={}] [{}ms]",
+                            request_packet.question.r#type,
+                            request_packet.question.domain_name,
+                            view.name,
+                            start.elapsed().as_millis()
+                        );
                     }
                 }
                 Err(e) => {
@@ -357,36 +320,6 @@ impl Resolver {
                 }
             }
         }
-    }
-}
-
-pub type RequestAssociationMap = HashMap<RequestKey, (SocketAddr, DnsPacket, Instant, CacheKey)>;
-
-#[derive(PartialEq, Eq, Clone, Debug, Hash)]
-pub struct RequestKey {
-    view: usize,
-    record_type: RecordType,
-    request_id: u16,
-    domain: String,
-}
-
-impl RequestKey {
-    pub fn new(view: usize, record_type: RecordType, request_id: u16, domain: String) -> Self {
-        RequestKey {
-            view,
-            record_type,
-            request_id,
-            domain,
-        }
-    }
-
-    pub(crate) fn from_packet(view: usize, packet: &DnsPacket) -> Self {
-        RequestKey::new(
-            view,
-            packet.question.r#type,
-            packet.header.request_id,
-            packet.question.domain_name.clone(),
-        )
     }
 }
 
@@ -494,7 +427,6 @@ mod test {
             config.general,
             views,
             UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         ));
         let resolver_addr = resolver.client_socket.local_addr().unwrap();
 
@@ -522,5 +454,61 @@ mod test {
             .unwrap();
         assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x1234);
         assert_eq!(reply[2] & 0x80, 0x80, "QR bit marks a response");
+    }
+
+    #[tokio::test]
+    async fn test_silent_upstream_does_not_block_later_queries() {
+        // Upstream drops the first query and answers every later one
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            upstream.recv_from(&mut buffer).await.unwrap();
+            loop {
+                let (_, from) = upstream.recv_from(&mut buffer).await.unwrap();
+                buffer[2] |= 0x80;
+                upstream.send_to(&buffer, from).await.unwrap();
+            }
+        });
+
+        let config = Config::from_toml(&format!(
+            "[[view]]\nname = \"any\"\nupstream = \"{upstream_addr}\""
+        ))
+        .unwrap();
+        let views = ViewTable::new(
+            config
+                .view
+                .iter()
+                .map(|v| View::from_config(v, vec![]))
+                .collect(),
+        );
+        let resolver = Arc::new(Resolver::new(
+            config.general,
+            views,
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        // The first query gets no reply, but `process` must still return
+        let first = Arc::clone(&resolver);
+        let first_query = dig_query(1);
+        timeout(
+            Duration::from_secs(10),
+            tokio::spawn(async move { first.process(&first_query, &client_addr).await }),
+        )
+        .await
+        .expect("process did not return after the upstream timeout")
+        .unwrap();
+
+        // A later query for another domain still gets answered
+        let second_query = dig_query(2);
+        resolver.process(&second_query, &client_addr).await;
+        let mut reply = [0u8; 512];
+        timeout(Duration::from_secs(2), client.recv_from(&mut reply))
+            .await
+            .expect("no reply to second query")
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 2);
     }
 }

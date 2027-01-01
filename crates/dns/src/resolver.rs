@@ -57,8 +57,10 @@ async fn resolve_domain_async(
     Ok((packet.answers, response))
 }
 
-/// Asynchronously send the incoming raw DNS packet to the relay DNS server and
-/// pipes the response back to the originating socket.
+/// Asynchronously sends the incoming raw DNS packet to the relay DNS server and returns the reply.
+/// Every call uses its own UDP socket, which is connected to the upstream. The socket only receives
+/// datagrams from the upstream, so a reply always belongs to this query. The call fails
+/// after `timeout`, so a lost reply can not block the caller forever.
 #[instrument(
     name = "relay_query",
     skip_all,
@@ -67,18 +69,40 @@ async fn resolve_domain_async(
 pub async fn relay_query_async(
     original_query: &DnsPacketBuffer,
     upstream_dns: std::net::SocketAddr,
-    socket: &tokio::net::UdpSocket,
+    timeout: Duration,
 ) -> Result<DnsPacketBuffer, Box<dyn std::error::Error + Send + Sync>> {
-    if let Err(e) = socket.send_to(original_query, upstream_dns).await {
+    let bind_address = if upstream_dns.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind_address)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "failed to bind upstream socket");
+            e
+        })?;
+    socket.connect(upstream_dns).await.map_err(|e| {
+        error!(error = %e, "failed to connect upstream socket");
+        e
+    })?;
+
+    if let Err(e) = socket.send(original_query).await {
         error!(error = %e, "failed to send request to upstream");
         return Err(e.into());
     }
 
     let mut response = [0; 512];
-    let (received, _) = socket.recv_from(&mut response).await.map_err(|e| {
-        error!(error = %e, "failed to receive response from upstream");
-        e
-    })?;
+    let received = tokio::time::timeout(timeout, socket.recv(&mut response))
+        .await
+        .map_err(|_| {
+            error!("timed out waiting for response from upstream");
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out")
+        })?
+        .map_err(|e| {
+            error!(error = %e, "failed to receive response from upstream");
+            e
+        })?;
     tracing::Span::current().record("response.bytes", received);
 
     Ok(response)

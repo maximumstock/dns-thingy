@@ -80,9 +80,8 @@ async fn start_server_with_acceptors(
         tokio::net::UdpSocket::bind((config.bind_address.clone(), config.bind_port))
             .await
             .unwrap();
-    let upstream_socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.unwrap();
 
-    let resolver = Arc::new(Resolver::new(config, views, client_socket, upstream_socket));
+    let resolver = Arc::new(Resolver::new(config, views, client_socket));
 
     let acceptor_task_handles: Vec<JoinHandle<_>> = (0..num_acceptor_tasks)
         .map(|_| {
